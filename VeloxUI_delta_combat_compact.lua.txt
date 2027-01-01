@@ -1,0 +1,772 @@
+--[[
+	VeloxUI 1.11.0 — Compact Luau UI Library + Guarded Client Combat/ESP Modules
+	Removes dead CanvasGroup/tween-bucket/Emoji/Logo/hook-stub bloat while keeping
+	viewport clamping, Maid cleanup, single-instance shutdown, Aimbot & ESP.
+]]
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local TweenService = game:GetService("TweenService")
+local UserInputService = game:GetService("UserInputService")
+local Workspace = game:GetService("Workspace")
+
+local LocalPlayer = Players.LocalPlayer
+if not LocalPlayer then
+	local t0 = os.clock()
+	repeat task.wait(0.05) until Players.LocalPlayer or (os.clock() - t0) >= 10
+	LocalPlayer = Players.LocalPlayer
+end
+
+local Env = _G
+if type(getgenv) == "function" then
+	local ok, g = pcall(getgenv)
+	if ok and type(g) == "table" then Env = g end
+end
+
+local Config = {
+	W = 640, H = 400, Top = 50, Side = 168, SideCompact = 64, CompactPx = 720,
+	MaxToasts = 4, ToastSec = 2.6, SplashSec = 0.7,
+	GuiName = "VeloxUi", EspGuiName = "VeloxEsp",
+}
+
+local Library = {
+	Version = "1.11.0",
+	AccentOrder = { "NEON_GREEN", "CRIMSON", "CYAN", "VIOLET" },
+	Accents = {
+		NEON_GREEN = { Color3.fromRGB(0, 255, 136), Color3.fromRGB(0, 200, 170) },
+		CRIMSON    = { Color3.fromRGB(255, 42, 85),  Color3.fromRGB(255, 120, 70) },
+		CYAN       = { Color3.fromRGB(0, 212, 255), Color3.fromRGB(110, 130, 255) },
+		VIOLET     = { Color3.fromRGB(160, 112, 255),Color3.fromRGB(226, 112, 255) },
+	},
+}
+
+local BG, BG2 = Color3.fromRGB(11, 13, 18), Color3.fromRGB(17, 20, 28)
+local CARD, CARD_H, CARD_P = Color3.fromRGB(22, 26, 35), Color3.fromRGB(28, 33, 44), Color3.fromRGB(34, 40, 54)
+local STROKE, TEXT, MUTED, DANGER = Color3.fromRGB(40, 47, 62), Color3.fromRGB(233, 238, 246), Color3.fromRGB(128, 140, 158), Color3.fromRGB(255, 70, 100)
+
+local TI_FAST = TweenInfo.new(0.14, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
+local TI_MED  = TweenInfo.new(0.24, Enum.EasingStyle.Quint, Enum.EasingDirection.Out)
+
+local function del(inst)
+	if typeof(inst) == "Instance" then pcall(inst.Destroy, inst) end
+end
+local function fire(fn, ...)
+	if type(fn) == "function" then
+		local ok, err = pcall(fn, ...)
+		if not ok then warn("[VeloxUI] " .. tostring(err)) end
+	end
+end
+local function new(cls, props, parent)
+	local ok, inst = pcall(Instance.new, cls)
+	if not ok or not inst then return nil end
+	for k, v in pairs(props or {}) do
+		if k ~= "Parent" then pcall(function() inst[k] = v end) end
+	end
+	if parent then pcall(function() inst.Parent = parent end) end
+	return inst
+end
+local function corner(p, r) return new("UICorner", { CornerRadius = UDim.new(0, r) }, p) end
+local function stroke(p, c, t, tr)
+	return new("UIStroke", { Color = c, Thickness = t or 1, Transparency = tr or 0, ApplyStrokeMode = Enum.ApplyStrokeMode.Border }, p)
+end
+local function pad(p, l, t, r, b)
+	return new("UIPadding", { PaddingLeft = UDim.new(0, l), PaddingTop = UDim.new(0, t), PaddingRight = UDim.new(0, r), PaddingBottom = UDim.new(0, b) }, p)
+end
+local function list(p, gap)
+	return new("UIListLayout", { Padding = UDim.new(0, gap), SortOrder = Enum.SortOrder.LayoutOrder }, p)
+end
+local function lbl(p, props)
+	local t = { BackgroundTransparency = 1, BorderSizePixel = 0, Font = Enum.Font.Gotham, TextColor3 = TEXT, TextSize = 13, TextXAlignment = Enum.TextXAlignment.Left }
+	for k, v in pairs(props or {}) do t[k] = v end
+	return new("TextLabel", t, p)
+end
+
+local function writable(c)
+	if typeof(c) ~= "Instance" then return false end
+	return pcall(function()
+		local f = Instance.new("Frame"); f.Size = UDim2.new(); f.BackgroundTransparency = 1; f.Parent = c; f:Destroy()
+	end)
+end
+local function getUiParent()
+	if type(gethui) == "function" then
+		local ok, ui = pcall(gethui)
+		if ok and writable(ui) then return ui end
+	end
+	local okC, core = pcall(game.GetService, game, "CoreGui")
+	if okC and core then
+		local okR, rg = pcall(core.FindFirstChild, core, "RobloxGui")
+		if okR and writable(rg) then return rg end
+		if writable(core) then return core end
+	end
+	if LocalPlayer then
+		local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui") or LocalPlayer:WaitForChild("PlayerGui", 5)
+		if writable(pg) then return pg end
+	end
+	return nil
+end
+
+local tweens = setmetatable({}, { __mode = "k" })
+local function tween(inst, info, goal, ch)
+	if not (typeof(inst) == "Instance" and inst.Parent) then return nil end
+	local clean = {}
+	for k, v in pairs(goal) do
+		if k ~= "GroupTransparency" then clean[k] = v end
+	end
+	if not next(clean) then return nil end
+	ch = ch or "main"
+	local b = tweens[inst]; if not b then b = {}; tweens[inst] = b end
+	if b[ch] then pcall(b[ch].Cancel, b[ch]) end
+	local ok, t = pcall(TweenService.Create, TweenService, inst, info, clean)
+	if not ok or not t then return nil end
+	b[ch] = t
+	t.Completed:Connect(function() if b[ch] == t then b[ch] = nil end end)
+	pcall(t.Play, t)
+	return t
+end
+
+local Maid = {}
+Maid.__index = Maid
+function Maid.new() return setmetatable({ t = {} }, Maid) end
+function Maid:Give(x) table.insert(self.t, x); return x end
+function Maid:Clean()
+	local t = self.t; self.t = {}
+	for i = #t, 1, -1 do
+		local x, k = t[i], typeof(t[i])
+		if k == "RBXScriptConnection" then pcall(x.Disconnect, x)
+		elseif k == "Instance" then del(x)
+		elseif k == "function" then pcall(x) end
+	end
+end
+
+local function keyName(k)
+	if not k or k == Enum.KeyCode.Unknown then return "None" end
+	return typeof(k) == "EnumItem" and k.Name or tostring(k)
+end
+
+-- Combat helpers ----------------------------------------------------------
+local function charParts(plr)
+	local c = plr and plr.Character
+	if not c then return nil end
+	return c, c:FindFirstChildOfClass("Humanoid"), c:FindFirstChild("HumanoidRootPart"), c:FindFirstChild("Head")
+end
+local function alive(hum)
+	return hum ~= nil and hum.Health > 0 and hum:GetState() ~= Enum.HumanoidStateType.Dead
+end
+local function sameTeam(plr)
+	if not LocalPlayer or not plr or LocalPlayer.Neutral or plr.Neutral then return false end
+	return LocalPlayer.Team ~= nil and LocalPlayer.Team == plr.Team
+end
+local function visible(cam, origin, part, char)
+	local p = RaycastParams.new()
+	p.FilterType = Enum.RaycastFilterType.Exclude
+	p.IgnoreWater = true
+	local ign = {}
+	if LocalPlayer and LocalPlayer.Character then table.insert(ign, LocalPlayer.Character) end
+	if cam then table.insert(ign, cam) end
+	p.FilterDescendantsInstances = ign
+	local d = part.Position - origin
+	if d.Magnitude <= 0.001 then return true end
+	local r = Workspace:Raycast(origin, d, p)
+	return not r or r.Instance:IsDescendantOf(char)
+end
+
+-- Window ------------------------------------------------------------------
+function Library:CreateWindow(opts)
+	opts = opts or {}
+	if type(Env.__VeloxUiShutdown) == "function" then pcall(Env.__VeloxUiShutdown) end
+	Env.__VeloxUiShutdown = nil
+
+	local parent = getUiParent()
+	if not parent then warn("[VeloxUI] No writable UI parent."); return nil end
+
+	for _, ch in ipairs(parent:GetChildren()) do
+		if ch.Name == Config.GuiName or ch.Name == Config.EspGuiName then del(ch) end
+	end
+
+	local maid = Maid.new()
+	local winObj = { Flags = {}, Controls = {}, Destroyed = false, Open = true }
+	local toggleKey = opts.ToggleKey or Enum.KeyCode.RightShift
+	local userScale, compact, capturing, suppressUntil = 1, false, false, 0
+	local accentName = Library.Accents[opts.Accent] and opts.Accent or "NEON_GREEN"
+	local accent, accent2 = Library.Accents[accentName][1], Library.Accents[accentName][2]
+
+	local themeCbs = {}
+	local function themed(fn) table.insert(themeCbs, fn); pcall(fn) end
+	function winObj:SetAccent(name)
+		local pair = Library.Accents[name]
+		if winObj.Destroyed or not pair then return end
+		accentName = name; accent, accent2 = pair[1], pair[2]
+		for _, fn in ipairs(themeCbs) do pcall(fn) end
+	end
+
+	local gui = maid:Give(new("ScreenGui", {
+		Name = Config.GuiName, ResetOnSpawn = false, IgnoreGuiInset = true,
+		ZIndexBehavior = Enum.ZIndexBehavior.Sibling, DisplayOrder = 999999,
+	}, parent))
+	if not gui then return nil end
+	pcall(function() gui.OnTopOfCoreBlur = true end)
+
+	local mover = new("Frame", {
+		Name = "Mover", AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5),
+		Size = UDim2.fromOffset(Config.W, Config.H), BackgroundTransparency = 1, ZIndex = 10,
+	}, gui)
+	local holder = new("Frame", {
+		Name = "Holder", AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5),
+		Size = UDim2.fromOffset(Config.W, Config.H), BackgroundTransparency = 1,
+	}, mover)
+	local uiScale = new("UIScale", { Scale = 1 }, holder)
+
+	local win = new("Frame", {
+		Name = "Window", AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5),
+		Size = UDim2.fromScale(1, 1), BackgroundColor3 = BG, BorderSizePixel = 0,
+	}, holder)
+	local winCorner = corner(win, 14)
+	local popScale = new("UIScale", { Scale = 0.96 }, win)
+	local winStroke = stroke(win, accent, 1.2, 0.6)
+	local bgGrad = new("UIGradient", { Color = ColorSequence.new(BG, BG2), Rotation = 35 }, win)
+	themed(function() winStroke.Color = accent end)
+
+	local spin = bgGrad and TweenService:Create(bgGrad, TweenInfo.new(40, Enum.EasingStyle.Linear, Enum.EasingDirection.InOut, -1), { Rotation = 395 })
+	if spin then pcall(spin.Play, spin); maid:Give(function() pcall(spin.Cancel, spin) end) end
+
+	local function vp() local c = Workspace.CurrentCamera; return c and c.ViewportSize or Vector2.new(1280, 720) end
+	local function clampCenter(x, y)
+		local v = vp()
+		local mx = math.max((v.X - mover.Size.X.Offset) * 0.5, 0)
+		local my = math.max((v.Y - mover.Size.Y.Offset) * 0.5, 0)
+		return UDim2.new(0.5, math.clamp(x, -mx, mx), 0.5, math.clamp(y, -my, my))
+	end
+
+	local tabs, relayoutTabs = {}, nil
+	local function relayout()
+		if winObj.Destroyed then return end
+		local v = vp()
+		local fit = math.min((v.X - 8) / Config.W, (v.Y - 8) / Config.H)
+		local auto = math.clamp(math.min((v.X - 24) / Config.W, (v.Y - 24) / Config.H), 0.5, 1.25)
+		local s = math.max(math.min(auto * userScale, fit), 0.4)
+		uiScale.Scale = s
+		mover.Size = UDim2.fromOffset(Config.W * s, Config.H * s)
+		compact = v.X < Config.CompactPx
+		mover.Position = clampCenter(mover.Position.X.Offset, mover.Position.Y.Offset)
+		if relayoutTabs then relayoutTabs() end
+	end
+	function winObj:SetScale(v) userScale = math.clamp(tonumber(v) or 1, 0.5, 1.5); relayout() end
+
+	local camConn
+	local function watchCam()
+		if camConn then camConn:Disconnect(); camConn = nil end
+		local c = Workspace.CurrentCamera
+		if c then camConn = c:GetPropertyChangedSignal("ViewportSize"):Connect(relayout) end
+		relayout()
+	end
+	maid:Give(function() if camConn then camConn:Disconnect() end end)
+	maid:Give(Workspace:GetPropertyChangedSignal("CurrentCamera"):Connect(watchCam))
+
+	local function draggable(handle, target, compute, onTap)
+		local drag, inp, p0, s0, moved, c1, c2 = false
+		local function stop()
+			drag, inp = false, nil
+			if c1 then c1:Disconnect(); c1 = nil end
+			if c2 then c2:Disconnect(); c2 = nil end
+		end
+		maid:Give(handle.InputBegan:Connect(function(input)
+			if drag or winObj.Destroyed then return end
+			if input.UserInputType ~= Enum.UserInputType.Touch and input.UserInputType ~= Enum.UserInputType.MouseButton1 then return end
+			drag, moved, inp = true, false, input
+			p0, s0 = Vector2.new(input.Position.X, input.Position.Y), target.Position
+			c1 = UserInputService.InputChanged:Connect(function(ch)
+				if not drag then return end
+				if inp.UserInputType == Enum.UserInputType.Touch and ch ~= inp then return end
+				if inp.UserInputType ~= Enum.UserInputType.Touch and ch.UserInputType ~= Enum.UserInputType.MouseMovement and ch ~= inp then return end
+				local d = Vector2.new(ch.Position.X, ch.Position.Y) - p0
+				if not moved and d.Magnitude >= 6 then moved = true end
+				if moved then target.Position = compute(s0, d) end
+			end)
+			c2 = UserInputService.InputEnded:Connect(function(en)
+				if not drag then return end
+				if en == inp or (inp.UserInputType == Enum.UserInputType.MouseButton1 and en.UserInputType == Enum.UserInputType.MouseButton1) then
+					local tap = not moved; stop(); if tap and onTap then onTap() end
+				end
+			end)
+		end))
+		maid:Give(stop)
+	end
+
+	-- Toasts --------------------------------------------------------------
+	local toastHolder = new("Frame", {
+		Name = "Toasts", AnchorPoint = Vector2.new(0.5, 0), Position = UDim2.new(0.5, 0, 0, 16),
+		Size = UDim2.fromOffset(320, 0), AutomaticSize = Enum.AutomaticSize.Y, BackgroundTransparency = 1, ZIndex = 200,
+	}, gui)
+	list(toastHolder, 6)
+	local toasts, toastSeq = {}, 0
+	function winObj:Notify(o)
+		if winObj.Destroyed then return end
+		o = o or {}; toastSeq += 1
+		local col = (o.Kind == "error") and DANGER or accent
+		local slot = new("Frame", { Size = UDim2.new(1, 0, 0, 44), BackgroundTransparency = 1, LayoutOrder = toastSeq }, toastHolder)
+		local card = new("Frame", { Name = "Card", Size = UDim2.fromScale(1, 1), BackgroundColor3 = CARD, BorderSizePixel = 0 }, slot)
+		corner(card, 10); stroke(card, col, 1, 0.5)
+		corner(new("Frame", { Size = UDim2.new(0, 3, 1, -16), Position = UDim2.fromOffset(8, 8), BackgroundColor3 = col, BorderSizePixel = 0 }, card), 2)
+		lbl(card, { Position = UDim2.fromOffset(20, 0), Size = UDim2.new(1, -30, 1, 0), Text = tostring(o.Text or ""), Font = Enum.Font.GothamMedium, TextTruncate = Enum.TextTruncate.AtEnd })
+		table.insert(toasts, slot)
+		while #toasts > Config.MaxToasts do del(table.remove(toasts, 1)) end
+		task.delay(o.Duration or Config.ToastSec, function() del(slot) end)
+	end
+
+	-- Top bar -------------------------------------------------------------
+	local top = new("Frame", { Size = UDim2.new(1, 0, 0, Config.Top), BackgroundTransparency = 1 }, win)
+	local pulse = corner(new("Frame", { Position = UDim2.new(0, 0, 1, -2), Size = UDim2.new(0.35, 0, 0, 2), BackgroundColor3 = accent, BackgroundTransparency = 0.25, BorderSizePixel = 0 }, top), 1)
+	themed(function() pulse.Parent.BackgroundColor3 = accent end)
+	local logo = new("Frame", { Position = UDim2.fromOffset(14, 10), Size = UDim2.fromOffset(30, 30), BackgroundColor3 = Color3.new(1, 1, 1), BackgroundTransparency = 0.15, BorderSizePixel = 0 }, top)
+	corner(logo, 8)
+	local logoGrad = new("UIGradient", { Color = ColorSequence.new(accent, accent2), Rotation = 45 }, logo)
+	themed(function() logoGrad.Color = ColorSequence.new(accent, accent2) end)
+	corner(new("Frame", { AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5), Size = UDim2.fromOffset(10, 10), BackgroundColor3 = BG, BorderSizePixel = 0 }, logo), 999)
+	lbl(top, { Position = UDim2.fromOffset(54, 8), Size = UDim2.new(1, -170, 0, 18), Text = tostring(opts.Title or "VELOX"), Font = Enum.Font.GothamBold, TextSize = 15, TextTruncate = Enum.TextTruncate.AtEnd })
+	lbl(top, { Position = UDim2.fromOffset(54, 27), Size = UDim2.new(1, -170, 0, 14), Text = tostring(opts.Subtitle or ""), TextSize = 11, TextColor3 = MUTED, TextTruncate = Enum.TextTruncate.AtEnd })
+
+	local function topBtn(txt, x, col)
+		local b = new("TextButton", { AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, x, 0.5, 0), Size = UDim2.fromOffset(36, 32), BackgroundColor3 = CARD, AutoButtonColor = false, Text = txt, Font = Enum.Font.GothamBold, TextSize = 16, TextColor3 = col, BorderSizePixel = 0 }, top)
+		corner(b, 8)
+		maid:Give(b.MouseEnter:Connect(function() tween(b, TI_FAST, { BackgroundColor3 = CARD_H }, "h") end))
+		maid:Give(b.MouseLeave:Connect(function() tween(b, TI_FAST, { BackgroundColor3 = CARD }, "h") end))
+		return b
+	end
+	local minBtn, closeBtn = topBtn("-", -56, TEXT), topBtn("x", -12, DANGER)
+
+	-- Sidebar & Content ---------------------------------------------------
+	local side = new("Frame", { Position = UDim2.fromOffset(0, Config.Top), Size = UDim2.new(0, Config.Side, 1, -Config.Top), BackgroundTransparency = 1 }, win)
+	new("Frame", { AnchorPoint = Vector2.new(1, 0), Position = UDim2.fromScale(1, 0), Size = UDim2.new(0, 1, 1, 0), BackgroundColor3 = STROKE, BackgroundTransparency = 0.4, BorderSizePixel = 0 }, side)
+	local tabList = new("Frame", { Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1 }, side)
+	pad(tabList, 10, 10, 10, 10); list(tabList, 6)
+	local content = new("Frame", { Position = UDim2.fromOffset(Config.Side, Config.Top), Size = UDim2.new(1, -Config.Side, 1, -Config.Top), BackgroundTransparency = 1, ClipsDescendants = true }, win)
+
+	local curTab
+	local function refreshTabs()
+		for _, t in ipairs(tabs) do
+			local on = t == curTab
+			t.btn.BackgroundTransparency = on and 0 or 1
+			t.lbl.TextColor3 = on and TEXT or MUTED
+			t.chip.BackgroundColor3 = on and accent or STROKE
+			t.chipTxt.TextColor3 = on and BG or MUTED
+			t.bar.BackgroundColor3 = accent
+		end
+	end
+	themed(refreshTabs)
+	relayoutTabs = function()
+		local w = compact and Config.SideCompact or Config.Side
+		side.Size = UDim2.new(0, w, 1, -Config.Top)
+		content.Position = UDim2.fromOffset(w, Config.Top)
+		content.Size = UDim2.new(1, -w, 1, -Config.Top)
+		for _, t in ipairs(tabs) do
+			t.lbl.Visible = not compact
+			t.chip.Position = compact and UDim2.new(0.5, -14, 0.5, 0) or UDim2.new(0, 8, 0.5, 0)
+		end
+	end
+	local function selectTab(t)
+		if t == curTab then return end
+		if curTab then curTab.page.Visible = false; curTab.bar.Size = UDim2.fromOffset(3, 0) end
+		curTab = t; t.page.Visible = true; t.scroll.CanvasPosition = Vector2.zero; t.bar.Size = UDim2.fromOffset(3, 18)
+		refreshTabs()
+	end
+
+	local hotkeys = {}
+	local function reg(o, c)
+		c.Default = o.Default
+		if o.Flag then winObj.Flags[o.Flag] = c:Get() end
+		if not o.NoReset then table.insert(winObj.Controls, c) end
+	end
+	local function commit(o, v) if o.Flag then winObj.Flags[o.Flag] = v end end
+	function winObj:ResetAll()
+		for _, c in ipairs(winObj.Controls) do if c.Default ~= nil then c:Set(c.Default, false) end end
+	end
+
+	function winObj:AddTab(tOpts)
+		tOpts = tOpts or {}
+		local name = tostring(tOpts.Name or ("Tab " .. #tabs + 1))
+		local btn = new("TextButton", { Size = UDim2.new(1, 0, 0, 42), BackgroundColor3 = CARD, BackgroundTransparency = 1, AutoButtonColor = false, Text = "", BorderSizePixel = 0, LayoutOrder = #tabs + 1 }, tabList)
+		corner(btn, 10)
+		local bar = corner(new("Frame", { AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.new(0, 0, 0.5, 0), Size = UDim2.fromOffset(3, 0), BackgroundColor3 = accent, BorderSizePixel = 0 }, btn), 2)
+		local chip = corner(new("Frame", { AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.new(0, 8, 0.5, 0), Size = UDim2.fromOffset(28, 28), BackgroundColor3 = STROKE, BorderSizePixel = 0 }, btn), 8)
+		local rawIcon = (type(tOpts.Icon) == "string" and tOpts.Icon ~= "") and tOpts.Icon or string.upper(string.sub(name, 1, 2))
+		local chipTxt = lbl(chip, { Size = UDim2.fromScale(1, 1), Text = rawIcon, Font = Enum.Font.GothamBold, TextSize = 13, TextXAlignment = Enum.TextXAlignment.Center })
+		local nLbl = lbl(btn, { Position = UDim2.fromOffset(46, 0), Size = UDim2.new(1, -50, 1, 0), Text = name, Font = Enum.Font.GothamMedium, TextColor3 = MUTED, TextTruncate = Enum.TextTruncate.AtEnd })
+		local page = new("Frame", { Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, Visible = false }, content)
+		local scroll = new("ScrollingFrame", { Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, BorderSizePixel = 0, ScrollBarThickness = 3, ScrollBarImageColor3 = STROKE, CanvasSize = UDim2.new(), AutomaticCanvasSize = Enum.AutomaticSize.Y, ScrollingDirection = Enum.ScrollingDirection.Y }, page)
+		pad(scroll, 12, 12, 12, 16); list(scroll, 8)
+		local td = { btn = btn, bar = bar, chip = chip, chipTxt = chipTxt, lbl = nLbl, page = page, scroll = scroll }
+		table.insert(tabs, td); relayoutTabs()
+		maid:Give(btn.Activated:Connect(function() selectTab(td) end))
+		if not curTab then selectTab(td) end
+
+		local order, tab = 0, {}
+		local function row(h, title, desc, res)
+			order += 1
+			local r = new("Frame", { Size = UDim2.new(1, 0, 0, h), BackgroundColor3 = CARD, BorderSizePixel = 0, ClipsDescendants = true, LayoutOrder = order }, scroll)
+			corner(r, 10); stroke(r, STROKE, 1, 0.35)
+			lbl(r, { Position = UDim2.fromOffset(14, 10), Size = UDim2.new(1, -(28 + res), 0, 18), Text = tostring(title or ""), Font = Enum.Font.GothamMedium, TextSize = 14, TextTruncate = Enum.TextTruncate.AtEnd })
+			lbl(r, { Position = UDim2.fromOffset(14, 30), Size = UDim2.new(1, -(28 + res), 0, 16), Text = tostring(desc or ""), TextSize = 11, TextColor3 = MUTED, TextTruncate = Enum.TextTruncate.AtEnd })
+			return r
+		end
+		local function hit(r, sz, pos)
+			local h = new("TextButton", { BackgroundTransparency = 1, Text = "", AutoButtonColor = false, Size = sz or UDim2.fromScale(1, 1), Position = pos or UDim2.new(), ZIndex = 5 }, r)
+			maid:Give(h.MouseEnter:Connect(function() tween(r, TI_FAST, { BackgroundColor3 = CARD_H }, "bg") end))
+			maid:Give(h.MouseLeave:Connect(function() tween(r, TI_FAST, { BackgroundColor3 = CARD }, "bg") end))
+			maid:Give(h.MouseButton1Down:Connect(function() tween(r, TI_FAST, { BackgroundColor3 = CARD_P }, "bg") end))
+			maid:Give(h.MouseButton1Up:Connect(function() tween(r, TI_FAST, { BackgroundColor3 = UserInputService.MouseEnabled and CARD_H or CARD }, "bg") end))
+			return h
+		end
+
+		function tab:AddSection(title)
+			order += 1
+			local s = new("Frame", { Size = UDim2.new(1, 0, 0, 24), BackgroundTransparency = 1, LayoutOrder = order }, scroll)
+			local m = corner(new("Frame", { Position = UDim2.fromOffset(2, 6), Size = UDim2.fromOffset(3, 12), BackgroundColor3 = accent, BorderSizePixel = 0 }, s), 2)
+			themed(function() m.Parent.BackgroundColor3 = accent end)
+			lbl(s, { Position = UDim2.fromOffset(12, 0), Size = UDim2.new(1, -12, 1, 0), Text = string.upper(tostring(title)), Font = Enum.Font.GothamBold, TextSize = 11, TextColor3 = MUTED })
+		end
+		function tab:AddToggle(o)
+			o = o or {}; local r = row(56, o.Title, o.Description, 72)
+			local pill = corner(new("Frame", { AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -14, 0.5, 0), Size = UDim2.fromOffset(44, 24), BackgroundColor3 = STROKE, BorderSizePixel = 0 }, r), 12)
+			local knob = corner(new("Frame", { AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.new(0, 3, 0.5, 0), Size = UDim2.fromOffset(18, 18), BackgroundColor3 = Color3.new(1, 1, 1), BorderSizePixel = 0 }, pill), 9)
+			local h, state = hit(r), o.Default == true
+			local function render() pill.BackgroundColor3 = state and accent or STROKE; knob.Position = state and UDim2.new(0, 23, 0.5, 0) or UDim2.new(0, 3, 0.5, 0) end
+			themed(render)
+			local c = { Get = function() return state end }
+			function c:Set(v, silent) state = v == true; render(); commit(o, state); if not silent then fire(o.Callback, state) end end
+			maid:Give(h.Activated:Connect(function() c:Set(not state, false) end))
+			reg(o, c); return c
+		end
+		function tab:AddSlider(o)
+			o = o or {}; local mn, mx = o.Min or 0, o.Max or 1; if mx < mn then mn, mx = mx, mn end
+			local step, fmt = math.max(tonumber(o.Step) or 0, 0), o.Format or "%.2f"
+			local r = row(78, o.Title, o.Description, 96)
+			local vLbl = lbl(r, { AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -14, 0, 10), Size = UDim2.fromOffset(90, 18), Font = Enum.Font.GothamMedium, TextColor3 = accent, TextXAlignment = Enum.TextXAlignment.Right })
+			local h = hit(r, UDim2.new(1, -16, 0, 32), UDim2.fromOffset(8, 44))
+			local tr = corner(new("Frame", { AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.new(0, 6, 0.5, 0), Size = UDim2.new(1, -12, 0, 6), BackgroundColor3 = STROKE, BorderSizePixel = 0 }, h), 3)
+			local fl = corner(new("Frame", { Size = UDim2.fromScale(0, 1), BackgroundColor3 = accent, BorderSizePixel = 0 }, tr), 3)
+			local kb = corner(new("Frame", { AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0, 0.5), Size = UDim2.fromOffset(16, 16), BackgroundColor3 = Color3.new(1, 1, 1), BorderSizePixel = 0 }, tr), 8)
+			local ks = stroke(kb, accent, 2, 0)
+			themed(function() vLbl.TextColor3 = accent; fl.BackgroundColor3 = accent; ks.Color = accent end)
+			local function snap(v) v = math.clamp(v, mn, mx); if step > 0 then v = math.clamp(mn + math.floor((v - mn) / step + 0.5) * step, mn, mx) end; return v end
+			local val = snap(tonumber(o.Default) or mn)
+			local function render() local rat = mx > mn and ((val - mn) / (mx - mn)) or 0; vLbl.Text = string.format(fmt, val); fl.Size = UDim2.fromScale(rat, 1); kb.Position = UDim2.fromScale(rat, 0.5) end
+			render()
+			local c = { Get = function() return val end }
+			function c:Set(v, silent) local n = tonumber(v); if not n then return end; local nv = snap(n); local ch = nv ~= val; val = nv; render(); commit(o, val); if ch and not silent then fire(o.Callback, val) end end
+			local dragInp, c1, c2
+			local function endDrag() dragInp = nil; if c1 then c1:Disconnect(); c1 = nil end; if c2 then c2:Disconnect(); c2 = nil end; if scroll.Parent then scroll.ScrollingEnabled = true end end
+			local function applyX(x) local rat = math.clamp((x - tr.AbsolutePosition.X) / math.max(tr.AbsoluteSize.X, 1), 0, 1); c:Set(mn + (mx - mn) * rat, false) end
+			maid:Give(h.InputBegan:Connect(function(inp)
+				if dragInp or winObj.Destroyed then return end
+				if inp.UserInputType ~= Enum.UserInputType.Touch and inp.UserInputType ~= Enum.UserInputType.MouseButton1 then return end
+				dragInp = inp; scroll.ScrollingEnabled = false; applyX(inp.Position.X)
+				c1 = UserInputService.InputChanged:Connect(function(ch)
+					if not dragInp then return end
+					if dragInp.UserInputType == Enum.UserInputType.Touch and ch ~= dragInp then return end
+					if dragInp.UserInputType ~= Enum.UserInputType.Touch and ch.UserInputType ~= Enum.UserInputType.MouseMovement and ch ~= dragInp then return end
+					applyX(ch.Position.X)
+				end)
+				c2 = UserInputService.InputEnded:Connect(function(en) if en == dragInp or (dragInp.UserInputType == Enum.UserInputType.MouseButton1 and en.UserInputType == Enum.UserInputType.MouseButton1) then endDrag() end end)
+			end))
+			maid:Give(endDrag); reg(o, c); return c
+		end
+		function tab:AddDropdown(o)
+			o = o or {}; local optsL = type(o.Options) == "table" and o.Options or {}
+			local expH = 56 + 4 + math.min(#optsL, 4) * 38 + 6
+			local r = row(56, o.Title, o.Description, 150)
+			local vLbl = lbl(r, { AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -34, 0, 28), Size = UDim2.fromOffset(110, 20), Font = Enum.Font.GothamMedium, TextSize = 12, TextColor3 = accent, TextXAlignment = Enum.TextXAlignment.Right, TextTruncate = Enum.TextTruncate.AtEnd })
+			local chev = lbl(r, { AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -14, 0, 28), Size = UDim2.fromOffset(14, 14), Text = "v", Font = Enum.Font.GothamBold, TextSize = 12, TextColor3 = MUTED, TextXAlignment = Enum.TextXAlignment.Center })
+			local h = hit(r, UDim2.new(1, 0, 0, 56))
+			local val, open, btns = o.Default ~= nil and o.Default or optsL[1], false, {}
+			local function refresh() vLbl.Text = tostring(val or ""); vLbl.TextColor3 = accent; for _, b in ipairs(btns) do b.btn.TextColor3 = b.v == val and accent or TEXT end end
+			local c = { Get = function() return val end }
+			function c:Set(v, silent) val = v; refresh(); commit(o, val); if not silent then fire(o.Callback, val) end end
+			local lf = new("ScrollingFrame", { Position = UDim2.fromOffset(8, 60), Size = UDim2.new(1, -16, 1, -66), BackgroundTransparency = 1, BorderSizePixel = 0, ScrollBarThickness = 2, ScrollBarImageColor3 = STROKE, CanvasSize = UDim2.fromOffset(0, #optsL * 38), ScrollingDirection = Enum.ScrollingDirection.Y, ZIndex = 6 }, r)
+			for i, ov in ipairs(optsL) do
+				local ob = corner(new("TextButton", { Position = UDim2.fromOffset(0, (i - 1) * 38), Size = UDim2.new(1, 0, 0, 34), BackgroundColor3 = BG2, AutoButtonColor = false, Text = tostring(ov), Font = Enum.Font.GothamMedium, TextSize = 12, TextColor3 = TEXT, BorderSizePixel = 0, ZIndex = 7 }, lf), 8)
+				table.insert(btns, { v = ov, btn = ob })
+				maid:Give(ob.Activated:Connect(function() open = false; tween(r, TI_MED, { Size = UDim2.new(1, 0, 0, 56) }, "sz"); chev.Rotation = 0; c:Set(ov, false) end))
+			end
+			themed(refresh)
+			maid:Give(h.Activated:Connect(function() open = not open; tween(r, TI_MED, { Size = UDim2.new(1, 0, 0, open and math.max(expH, 64) or 56) }, "sz"); chev.Rotation = open and 180 or 0 end))
+			reg(o, c); return c
+		end
+		function tab:AddButton(o)
+			o = o or {}; local r = row(56, o.Title, o.Description, 130); local danger = o.Style == "danger"
+			local b = corner(new("TextButton", { AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -14, 0.5, 0), Size = UDim2.fromOffset(104, 32), BackgroundColor3 = danger and DANGER or accent, AutoButtonColor = false, Text = tostring(o.Label or "RUN"), Font = Enum.Font.GothamBold, TextSize = 12, TextColor3 = BG, BorderSizePixel = 0 }, r), 8)
+			if not danger then themed(function() b.BackgroundColor3 = accent end) end
+			maid:Give(b.Activated:Connect(function() fire(o.Callback) end))
+		end
+		function tab:AddKeybind(o)
+			o = o or {}; local r = row(56, o.Title, o.Description, 130)
+			local b = corner(new("TextButton", { AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -14, 0.5, 0), Size = UDim2.fromOffset(104, 32), BackgroundColor3 = BG2, AutoButtonColor = false, Text = "", Font = Enum.Font.GothamMedium, TextSize = 12, TextColor3 = TEXT, BorderSizePixel = 0 }, r), 8)
+			local bs = stroke(b, accent, 1, 0.2); themed(function() bs.Color = accent end)
+			local val, listening, capConn = o.Default or Enum.KeyCode.Unknown, false
+			local function render() b.Text = listening and "Press a key..." or keyName(val) end
+			local c = { Get = function() return val end }
+			function c:Set(k, silent) val = k or Enum.KeyCode.Unknown; render(); commit(o, val); if not silent then fire(o.Callback, val) end end
+			local function stop() listening, capturing = false, false; if capConn then capConn:Disconnect(); capConn = nil end; render() end
+			maid:Give(b.Activated:Connect(function()
+				if winObj.Destroyed then return end
+				if listening then stop(); return end
+				listening, capturing = true, true; render()
+				capConn = UserInputService.InputBegan:Connect(function(inp, gp)
+					if gp or inp.UserInputType ~= Enum.UserInputType.Keyboard then return end
+					local k = inp.KeyCode == Enum.KeyCode.Escape and Enum.KeyCode.Unknown or inp.KeyCode
+					stop(); suppressUntil = os.clock() + 0.15; c:Set(k, false)
+				end)
+			end))
+			maid:Give(stop); render()
+			if o.Pressed then table.insert(hotkeys, function(k) if val ~= Enum.KeyCode.Unknown and k == val then fire(o.Pressed) end end) end
+			reg(o, c); return c
+		end
+		return tab
+	end
+
+	-- ESP overlay ---------------------------------------------------------
+	local espGui = maid:Give(new("ScreenGui", { Name = Config.EspGuiName, ResetOnSpawn = false, IgnoreGuiInset = true, ZIndexBehavior = Enum.ZIndexBehavior.Sibling, DisplayOrder = 999998 }, parent))
+	local esp = {}
+	local function clearEsp(p) local e = esp[p]; if e then del(e.box); del(e.tag); esp[p] = nil end end
+	maid:Give(function() for p in pairs(esp) do clearEsp(p) end end)
+	maid:Give(Players.PlayerRemoving:Connect(clearEsp))
+	local function ensureEsp(p)
+		if esp[p] then return esp[p] end
+		local box = new("Frame", { BackgroundTransparency = 1, BorderSizePixel = 0, Visible = false, ZIndex = 1 }, espGui)
+		local st = stroke(box, accent, 1.4, 0.15)
+		local tag = lbl(espGui, { Size = UDim2.fromOffset(220, 18), Font = Enum.Font.GothamBold, TextSize = 11, TextXAlignment = Enum.TextXAlignment.Center, Visible = false, ZIndex = 2 })
+		stroke(tag, Color3.new(), 1, 0.25)
+		esp[p] = { box = box, st = st, tag = tag }
+		return esp[p]
+	end
+
+	-- Combat tab ----------------------------------------------------------
+	local combat = winObj:AddTab({ Name = "Combat", Icon = "🎯" })
+	combat:AddSection("Silent Aim")
+	combat:AddToggle({ Title = "Silent aim", Description = "Redirects supported aim paths only when aiming", Default = false, Flag = "silentAimEnabled" })
+	combat:AddDropdown({ Title = "Hook method", Description = "Auto tries safe fallbacks", Options = { "Auto", "RaycastLib", "MouseHit", "TargetOnly" }, Default = "Auto", Flag = "silentMethod" })
+	combat:AddToggle({ Title = "Require aim state", Description = "Only engages while aiming", Default = true, Flag = "silentRequireAim" })
+	combat:AddToggle({ Title = "Wall check", Description = "Skips blocked targets", Default = true, Flag = "aimbotVisCheck" })
+	combat:AddToggle({ Title = "Team check", Description = "Ignores teammates", Default = true, Flag = "aimbotTeamCheck" })
+	combat:AddSection("ESP")
+	combat:AddToggle({ Title = "ESP boxes", Description = "2D bounding boxes", Default = false, Flag = "espEnabled" })
+	combat:AddToggle({ Title = "ESP tags", Description = "Name and distance", Default = true, Flag = "espShowTags" })
+	combat:AddToggle({ Title = "ESP team check", Description = "Hides teammates", Default = true, Flag = "espTeamCheck" })
+	combat:AddSection("Assist Logic")
+	combat:AddToggle({ Title = "Soft aim assist", Description = "Gentle camera pull while aiming", Default = false, Flag = "softAimEnabled" })
+	combat:AddToggle({ Title = "Yield on manual move", Description = "Unlocks on manual drag/pan", Default = true, Flag = "aimYieldManual" })
+
+	local baseFov, aimTouches, aimHoldUntil = nil, {}, 0
+	local function isUiPt(pos)
+		if not mover.Visible or not winObj.Open then return false end
+		local ap, asz = mover.AbsolutePosition, mover.AbsoluteSize
+		return pos.X >= ap.X and pos.X <= ap.X + asz.X and pos.Y >= ap.Y and pos.Y <= ap.Y + asz.Y
+	end
+	maid:Give(UserInputService.TouchStarted:Connect(function(inp, gp)
+		if gp or isUiPt(inp.Position) then return end
+		if inp.Position.X >= vp().X * 0.45 then aimTouches[inp] = os.clock(); aimHoldUntil = math.max(aimHoldUntil, os.clock() + 0.22) end
+	end))
+	maid:Give(UserInputService.TouchEnded:Connect(function(inp) aimTouches[inp] = nil end))
+
+	local function isAiming(cam)
+		if not cam then return false end
+		local fov = cam.FieldOfView
+		if not baseFov or fov > baseFov then baseFov = fov end
+		if (baseFov - fov) >= 5 then return true end
+		local char = LocalPlayer and LocalPlayer.Character
+		if char then
+			if char:GetAttribute("Aiming") or char:GetAttribute("ADS") or char:GetAttribute("IsAiming") then return true end
+			local tool = char:FindFirstChildOfClass("Tool")
+			if tool and (tool:GetAttribute("Aiming") or tool:GetAttribute("ADS") or tool:GetAttribute("Firing")) then return true end
+		end
+		if UserInputService.MouseEnabled and UserInputService:IsMouseButtonPressed(Enum.UserInputType.MouseButton2) then return true end
+		if UserInputService.TouchEnabled then
+			local now = os.clock()
+			for t, t0 in pairs(aimTouches) do if t and not isUiPt(t.Position) and (now - t0) >= 0.06 then return true end end
+			if now < aimHoldUntil then return true end
+		end
+		return false
+	end
+
+	local function bestTarget(cam, v, center)
+		local f = winObj.Flags
+		local maxD, tc, vc = math.min(v.X, v.Y) * 0.42, f.aimbotTeamCheck ~= false, f.aimbotVisCheck ~= false
+		local best, bestScore, orig = nil, math.huge, cam.CFrame.Position
+		for _, plr in ipairs(Players:GetPlayers()) do
+			if plr ~= LocalPlayer and not (tc and sameTeam(plr)) then
+				local c, hum, hrp, head = charParts(plr)
+				if c and alive(hum) and hrp then
+					local part = head or hrp
+					local sp, on = cam:WorldToViewportPoint(hrp.Position + Vector3.new(0, 1.35, 0))
+					if on and sp.Z > 0 then
+						local d2 = (Vector2.new(sp.X, sp.Y) - center).Magnitude
+						if d2 <= maxD and (not vc or visible(cam, orig, part, c)) then
+							local sc = d2 + (hrp.Position - orig).Magnitude * 0.15
+							if sc < bestScore then bestScore, best = sc, part end
+						end
+					end
+				end
+			end
+		end
+		return best
+	end
+
+	local silentTarget, aimPt, lastMan, lastPan, sticky, stickyUntil, smoothPt = nil, nil, 0, 0, nil, 0, nil
+	Env.VeloxSilentTarget, Env.VeloxSilentPoint = nil, nil
+	function winObj:GetSilentTarget() return silentTarget, aimPt end
+	function winObj:ComputeAimRay(origin, maxDist)
+		local cam = Workspace.CurrentCamera
+		local orig = origin or (cam and cam.CFrame.Position) or Vector3.zero
+		local mode = winObj.Flags.silentMethod or "Auto"
+		if winObj.Flags.silentAimEnabled and silentTarget and (mode == "Auto" or mode == "MouseHit" or mode == "TargetOnly") then
+			local d = silentTarget.Position - orig
+			if d.Magnitude > 0.001 then return Ray.new(orig, d.Unit * (maxDist or 1000)) end
+		end
+		return Ray.new(orig, (cam and cam.CFrame.LookVector or Vector3.new(0, 0, -1)) * (maxDist or 1000))
+	end
+
+	maid:Give(UserInputService.InputChanged:Connect(function(inp, gp)
+		if gp then return end
+		if inp.UserInputType == Enum.UserInputType.MouseMovement and inp.Delta.Magnitude > 4 then lastMan = os.clock()
+		elseif inp.UserInputType == Enum.UserInputType.Touch and inp.Delta.Magnitude > 2 then lastMan = os.clock(); lastPan = os.clock() end
+	end))
+
+	maid:Give(RunService.RenderStepped:Connect(function(dt)
+		if winObj.Destroyed then return end
+		local cam = Workspace.CurrentCamera; if not cam then return end
+		dt = math.clamp(tonumber(dt) or (1 / 60), 1 / 240, 0.1)
+		local now, f = os.clock(), winObj.Flags
+		if cam.CameraType == Enum.CameraType.Scriptable and not f.softAimEnabled then cam.CameraType = Enum.CameraType.Custom end
+		local v = vp()
+		local center = UserInputService.MouseEnabled and Vector2.new(UserInputService:GetMouseLocation().X, UserInputService:GetMouseLocation().Y) or Vector2.new(v.X * 0.5, v.Y * 0.5)
+		local manualBreak = (f.aimYieldManual ~= false) and (now - lastMan) < 0.45
+		local aimOk = (f.silentRequireAim == false) or isAiming(cam)
+
+		if (f.silentAimEnabled or f.softAimEnabled) and aimOk and not manualBreak then
+			local part = bestTarget(cam, v, center)
+			if not part and sticky and sticky.Parent and now < stickyUntil then
+				local sc, sh = sticky.Parent, sticky.Parent:FindFirstChildOfClass("Humanoid")
+				local _, on = cam:WorldToViewportPoint(sticky.Position)
+				if alive(sh) and on and (f.aimbotVisCheck == false or visible(cam, cam.CFrame.Position, sticky, sc)) then part = sticky end
+			end
+			if part then
+				sticky, stickyUntil = part, now + 0.18
+				local root = part.Parent and part.Parent:FindFirstChild("HumanoidRootPart")
+				local vel = (root and root:IsA("BasePart")) and root.AssemblyLinearVelocity or Vector3.zero
+				local raw = part.Position + vel * 0.06
+				smoothPt = smoothPt and smoothPt:Lerp(raw, 1 - math.exp(-18 * dt)) or raw
+				aimPt, silentTarget = smoothPt, f.silentAimEnabled and part or nil
+			else
+				smoothPt, aimPt, silentTarget = nil, nil, nil
+			end
+			Env.VeloxSilentTarget, Env.VeloxSilentPoint = silentTarget, aimPt
+			if f.softAimEnabled and aimPt and (now - lastPan) >= 0.16 and cam.CameraType == Enum.CameraType.Custom then
+				local des = CFrame.lookAt(cam.CFrame.Position, aimPt)
+				if math.acos(math.clamp(cam.CFrame.LookVector:Dot(des.LookVector), -1, 1)) > 0.002 then
+					cam.CFrame = cam.CFrame:Lerp(des, 1 - math.exp(-7.2 * dt))
+				end
+			end
+		else
+			sticky, smoothPt, aimPt, silentTarget = nil, nil, nil, nil
+			Env.VeloxSilentTarget, Env.VeloxSilentPoint = nil, nil
+		end
+
+		local active, camPos = {}, cam.CFrame.Position
+		if f.espEnabled then
+			local tc = f.espTeamCheck ~= false
+			for _, plr in ipairs(Players:GetPlayers()) do
+				if plr ~= LocalPlayer then
+					active[plr] = true
+					local e = ensureEsp(plr)
+					local c, hum, hrp, head = charParts(plr)
+					local dist = hrp and (hrp.Position - camPos).Magnitude or math.huge
+					local show = false
+					if c and alive(hum) and hrp and not (tc and sameTeam(plr)) and dist <= 1200 then
+						local top, tOn = cam:WorldToViewportPoint((head and head.Position or hrp.Position) + Vector3.new(0, 1.1, 0))
+						local bot, bOn = cam:WorldToViewportPoint(hrp.Position - Vector3.new(0, 3, 0))
+						if tOn and bOn and top.Z > 0 and bot.Z > 0 then
+							local h = math.max(math.abs(bot.Y - top.Y), 16)
+							local w = math.clamp(h * 0.58, 14, 240)
+							local cx = (top.X + bot.X) * 0.5
+							e.box.Position, e.box.Size, e.st.Color, e.box.Visible = UDim2.fromOffset(cx - w * 0.5, top.Y), UDim2.fromOffset(w, h), accent, true
+							e.tag.Position, e.tag.Text, e.tag.Visible = UDim2.fromOffset(cx - 110, top.Y - 20), string.format("%s [%d]", plr.Name, math.floor(dist + 0.5)), f.espShowTags ~= false
+							show = true
+						end
+					end
+					if not show then e.box.Visible, e.tag.Visible = false, false end
+				end
+			end
+		end
+		for p in pairs(esp) do if not active[p] then clearEsp(p) end end
+	end))
+
+	-- Settings tab --------------------------------------------------------
+	function winObj:AddSettingsTab()
+		local t = winObj:AddTab({ Name = "Settings", Icon = "⚙️" })
+		t:AddSection("Interface")
+		t:AddDropdown({ Title = "Accent color", Description = "Recolors controls", Options = Library.AccentOrder, Default = accentName, NoReset = true, Callback = function(v) winObj:SetAccent(v) end })
+		t:AddSlider({ Title = "UI scale", Description = "Size multiplier", Min = 0.75, Max = 1.35, Step = 0.05, Default = 1, Format = "%.2fx", NoReset = true, Callback = function(v) winObj:SetScale(v) end })
+		t:AddKeybind({ Title = "Menu key", Description = "Toggle visibility (Esc clears)", Default = toggleKey, NoReset = true, Callback = function(k) toggleKey = k end })
+		t:AddSection("Session")
+		t:AddButton({ Title = "Reset controls", Description = "Restore defaults", Label = "RESET", Callback = function() winObj:ResetAll(); winObj:Notify({ Text = "Controls reset" }) end })
+		t:AddButton({ Title = "Unload interface", Description = "Disconnect and destroy", Label = "UNLOAD", Style = "danger", Callback = function() winObj:Destroy() end })
+		return t
+	end
+
+	local pill = corner(new("TextButton", {
+		Name = "RestorePill", AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.new(0, 12, 0.5, 0),
+		Size = UDim2.fromOffset(112, 42), BackgroundColor3 = CARD, AutoButtonColor = false, Text = tostring(opts.Title or "VELOX"),
+		Font = Enum.Font.GothamBold, TextSize = 13, TextColor3 = accent, BorderSizePixel = 0, Visible = false, ZIndex = 20,
+	}, gui), 12)
+	local pillSt = stroke(pill, accent, 1.4, 0.3)
+	themed(function() pill.TextColor3 = accent; pillSt.Color = accent end)
+
+	function winObj:SetOpen(open)
+		if winObj.Destroyed then return end
+		winObj.Open = open == true
+		pill.Visible = not winObj.Open
+		mover.Visible = winObj.Open
+		if winObj.Open then
+			winCorner.CornerRadius = UDim.new(0, 999)
+			tween(winCorner, TweenInfo.new(0.58, Enum.EasingStyle.Quint, Enum.EasingDirection.Out), { CornerRadius = UDim.new(0, 14) }, "morph")
+			tween(popScale, TweenInfo.new(0.55, Enum.EasingStyle.Quint, Enum.EasingDirection.Out), { Scale = 1 }, "pop")
+		end
+	end
+	function winObj:Toggle() winObj:SetOpen(not winObj.Open) end
+
+	local shutdown
+	function winObj:Destroy()
+		if winObj.Destroyed then return end
+		winObj.Destroyed = true; capturing = false
+		table.clear(themeCbs); table.clear(hotkeys); table.clear(winObj.Controls)
+		if Env.__VeloxUiShutdown == shutdown then Env.__VeloxUiShutdown = nil end
+		maid:Clean()
+	end
+	shutdown = function() winObj:Destroy() end
+	Env.__VeloxUiShutdown = shutdown
+
+	draggable(top, mover, function(s0, d) return clampCenter(s0.X.Offset + d.X, s0.Y.Offset + d.Y) end)
+	draggable(pill, pill, function(s0, d)
+		local v = vp()
+		local my = math.max((v.Y - pill.AbsoluteSize.Y) * 0.5, 0)
+		return UDim2.new(0, math.clamp(s0.X.Offset + d.X, 0, math.max(v.X - pill.AbsoluteSize.X, 0)), 0.5, math.clamp(s0.Y.Offset + d.Y, -my, my))
+	end, function() winObj:SetOpen(true) end)
+
+	maid:Give(minBtn.Activated:Connect(function() winObj:SetOpen(false) end))
+	maid:Give(closeBtn.Activated:Connect(function() winObj:Destroy() end))
+	maid:Give(UserInputService.InputBegan:Connect(function(inp, gp)
+		if winObj.Destroyed or gp or capturing or os.clock() < suppressUntil or inp.UserInputType ~= Enum.UserInputType.Keyboard then return end
+		if toggleKey ~= Enum.KeyCode.Unknown and inp.KeyCode == toggleKey then winObj:Toggle(); return end
+		for _, fn in ipairs(hotkeys) do fn(inp.KeyCode) end
+	end))
+
+	watchCam()
+	winObj:SetOpen(true)
+	return winObj
+end
+
+if Env.VeloxUiDemo ~= false then
+	local w = Library:CreateWindow({ Title = Env.VeloxTitle or "VELOX", Subtitle = Env.VeloxSubtitle or "Combat UI", Accent = Env.VeloxAccent or "NEON_GREEN" })
+	if w then w:AddSettingsTab() end
+end
+
+return Library
